@@ -105,7 +105,7 @@ export default function EventIntakePanel({
     setIsGeocoding(true);
     setGeocodingError(null);
     try {
-      const apiKey = (import.meta as any).env?.VITE_MAPTILER_API_KEY || "P9WweRtarGwCzzxvY3wP";
+      const apiKey = (import.meta as any).env?.VITE_MAPTILER_API_KEY || "";
       const cleanQuery = queryText.toLowerCase().includes("bengaluru") || queryText.toLowerCase().includes("bangalore")
         ? queryText
         : `${queryText}, Bengaluru`;

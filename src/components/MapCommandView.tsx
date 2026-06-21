@@ -69,57 +69,287 @@ const getCorridorPolyline = (corridorName?: string): L.LatLngTuple[] | null => {
   return null;
 };
 
-const getEventCorridorPath = (
+const OVERPASS_API_URL = "https://overpass-api.de/api/interpreter";
+const OSRM_ROUTE_API_URL = "https://router.project-osrm.org/route/v1/driving";
+const ROAD_LOOKUP_RADIUS_METERS = 220;
+const ROAD_RENDER_HALF_LENGTH_METERS = 420;
+
+type OsmRoadWay = {
+  id: number;
+  tags?: Record<string, string>;
+  geometry?: Array<{ lat: number; lon: number }>;
+};
+
+type ClosestRoadSegment = {
+  index: number;
+  distanceMeters: number;
+  projectedPoint: L.LatLngTuple;
+};
+
+const roadGeometryCache = new Map<string, Promise<L.LatLngTuple[] | null>>();
+
+const isValidMapCoordinate = (lat?: number, lng?: number): boolean => {
+  return typeof lat === "number" && typeof lng === "number" && !isNaN(lat) && !isNaN(lng) && lat !== 0 && lng !== 0;
+};
+
+const roadLookupCacheKey = (
   lat: number,
   lng: number,
   corridorName: string,
   endLat?: number,
   endLng?: number
-): L.LatLngTuple[] => {
-  // If we have a matching high-fidelity pre-defined corridor, use it
-  const predefined = getCorridorPolyline(corridorName);
-  if (predefined && predefined.length > 0) {
-    return predefined;
-  }
-
-  // If we have a valid destination coordinate provided, draw a path from start to destination with a slight bend
-  if (endLat && endLng && !isNaN(endLat) && !isNaN(endLng) && endLat !== 0 && endLng !== 0 && (lat !== endLat || lng !== endLng)) {
-    const midLat = (lat + endLat) / 2 + 0.001;
-    const midLng = (lng + endLng) / 2 - 0.001;
-    return [
-      [lat, lng],
-      [midLat, midLng],
-      [endLat, endLng]
-    ];
-  }
-
-  // Fallback: Generate a localized road-segment vector based on named corridors or default flow direction
-  const cleanName = (corridorName || "").toLowerCase();
-  let deltaLat = 0.003;
-  let deltaLng = 0.003;
-
-  if (cleanName.includes("outer ring") || cleanName.includes("orr")) {
-    deltaLat = -0.004;
-    deltaLng = 0.004;
-  } else if (cleanName.includes("tumkur") || cleanName.includes("peenya")) {
-    deltaLat = 0.005;
-    deltaLng = -0.002;
-  } else if (cleanName.includes("hosur") || cleanName.includes("silk board")) {
-    deltaLat = -0.005;
-    deltaLng = 0.002;
-  } else if (cleanName.includes("whitefield") || cleanName.includes("itpl")) {
-    deltaLat = 0.001;
-    deltaLng = 0.005;
-  } else if (cleanName.includes("majestic") || cleanName.includes("kg road") || cleanName.includes("anand rao")) {
-    deltaLat = 0.003;
-    deltaLng = -0.003;
-  }
-
+): string => {
   return [
-    [lat, lng],
-    [lat + deltaLat * 0.45, lng + deltaLng * 0.45],
-    [lat + deltaLat, lng + deltaLng]
+    lat.toFixed(5),
+    lng.toFixed(5),
+    (corridorName || "unknown").trim().toLowerCase(),
+    typeof endLat === "number" ? endLat.toFixed(5) : "",
+    typeof endLng === "number" ? endLng.toFixed(5) : ""
+  ].join("|");
+};
+
+const toMeters = (lat: number, lng: number, originLat: number, originLng: number) => {
+  const earthRadius = 6371000;
+  const x = (lng - originLng) * Math.PI / 180 * earthRadius * Math.cos(originLat * Math.PI / 180);
+  const y = (lat - originLat) * Math.PI / 180 * earthRadius;
+  return { x, y };
+};
+
+const fromMeters = (x: number, y: number, originLat: number, originLng: number): L.LatLngTuple => {
+  const earthRadius = 6371000;
+  const lat = originLat + (y / earthRadius) * 180 / Math.PI;
+  const lng = originLng + (x / (earthRadius * Math.cos(originLat * Math.PI / 180))) * 180 / Math.PI;
+  return [lat, lng];
+};
+
+const distanceMeters = (a: L.LatLngTuple, b: L.LatLngTuple): number => {
+  return L.latLng(a[0], a[1]).distanceTo(L.latLng(b[0], b[1]));
+};
+
+const interpolatePoint = (from: L.LatLngTuple, to: L.LatLngTuple, ratio: number): L.LatLngTuple => {
+  return [
+    from[0] + (to[0] - from[0]) * ratio,
+    from[1] + (to[1] - from[1]) * ratio
   ];
+};
+
+const findClosestRoadSegment = (points: L.LatLngTuple[], lat: number, lng: number): ClosestRoadSegment | null => {
+  if (points.length < 2) return null;
+
+  const incident = toMeters(lat, lng, lat, lng);
+  let closest: ClosestRoadSegment | null = null;
+
+  for (let index = 0; index < points.length - 1; index++) {
+    const start = toMeters(points[index][0], points[index][1], lat, lng);
+    const end = toMeters(points[index + 1][0], points[index + 1][1], lat, lng);
+    const dx = end.x - start.x;
+    const dy = end.y - start.y;
+    const segmentLengthSquared = dx * dx + dy * dy;
+    if (segmentLengthSquared === 0) continue;
+
+    const projectionRatio = Math.max(0, Math.min(1, ((incident.x - start.x) * dx + (incident.y - start.y) * dy) / segmentLengthSquared));
+    const projectedX = start.x + projectionRatio * dx;
+    const projectedY = start.y + projectionRatio * dy;
+    const distance = Math.sqrt((incident.x - projectedX) ** 2 + (incident.y - projectedY) ** 2);
+
+    if (!closest || distance < closest.distanceMeters) {
+      closest = {
+        index,
+        distanceMeters: distance,
+        projectedPoint: fromMeters(projectedX, projectedY, lat, lng)
+      };
+    }
+  }
+
+  return closest;
+};
+
+const collectRoadSide = (
+  points: L.LatLngTuple[],
+  startIndex: number,
+  projectedPoint: L.LatLngTuple,
+  direction: -1 | 1,
+  targetMeters: number
+): L.LatLngTuple[] => {
+  const collected: L.LatLngTuple[] = [];
+  let remaining = targetMeters;
+  let current = projectedPoint;
+  let nextIndex = direction === -1 ? startIndex : startIndex + 1;
+
+  while (remaining > 0 && nextIndex >= 0 && nextIndex < points.length) {
+    const next = points[nextIndex];
+    const segmentDistance = distanceMeters(current, next);
+
+    if (segmentDistance >= remaining) {
+      collected.push(interpolatePoint(current, next, remaining / segmentDistance));
+      break;
+    }
+
+    collected.push(next);
+    remaining -= segmentDistance;
+    current = next;
+    nextIndex += direction;
+  }
+
+  return collected;
+};
+
+const extractRoadSegmentAroundIncident = (
+  points: L.LatLngTuple[],
+  closest: ClosestRoadSegment,
+  halfLengthMeters: number = ROAD_RENDER_HALF_LENGTH_METERS
+): L.LatLngTuple[] => {
+  const backward = collectRoadSide(points, closest.index, closest.projectedPoint, -1, halfLengthMeters).reverse();
+  const forward = collectRoadSide(points, closest.index, closest.projectedPoint, 1, halfLengthMeters);
+  const segment = [...backward, closest.projectedPoint, ...forward];
+  return segment.length >= 2 ? segment : points.slice(0, 2);
+};
+
+const corridorSearchTokens = (corridorName?: string): string[] => {
+  const normalized = (corridorName || "")
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, " ")
+    .replace(/\b(road|rd|main|corridor|non|unknown)\b/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+
+  if (!normalized) return [];
+  return normalized.split(" ").filter(token => token.length >= 3);
+};
+
+const roadNameMatchScore = (way: OsmRoadWay, corridorName?: string): number => {
+  const tokens = corridorSearchTokens(corridorName);
+  if (tokens.length === 0) return 0;
+
+  const roadName = `${way.tags?.name || ""} ${way.tags?.ref || ""}`.toLowerCase();
+  if (!roadName.trim()) return 0;
+
+  return tokens.reduce((score, token) => score + (roadName.includes(token) ? 1 : 0), 0);
+};
+
+const highwayPriorityPenalty = (highway?: string): number => {
+  const priority: Record<string, number> = {
+    motorway: -35,
+    trunk: -30,
+    primary: -25,
+    secondary: -18,
+    tertiary: -10,
+    residential: 0,
+    unclassified: 4,
+    service: 18,
+    living_street: 20
+  };
+  return priority[highway || ""] ?? 8;
+};
+
+const fetchNearbyOsmRoads = async (lat: number, lng: number, radiusMeters: number): Promise<OsmRoadWay[]> => {
+  const query = `
+    [out:json][timeout:8];
+    way(around:${radiusMeters},${lat},${lng})
+      ["highway"]
+      ["highway"!~"footway|path|cycleway|steps|pedestrian|track|bridleway|corridor|elevator|platform"];
+    out tags geom;
+  `;
+
+  const response = await fetch(`${OVERPASS_API_URL}?data=${encodeURIComponent(query)}`);
+  if (!response.ok) throw new Error(`Overpass returned ${response.status}`);
+
+  const data = await response.json();
+  return (data.elements || []).filter((element: OsmRoadWay) => Array.isArray(element.geometry) && element.geometry.length >= 2);
+};
+
+const getNearestOsmRoadSegment = async (
+  lat: number,
+  lng: number,
+  corridorName: string
+): Promise<L.LatLngTuple[] | null> => {
+  try {
+    const roadWays = [
+      ...(await fetchNearbyOsmRoads(lat, lng, ROAD_LOOKUP_RADIUS_METERS)),
+      ...(await fetchNearbyOsmRoads(lat, lng, ROAD_LOOKUP_RADIUS_METERS * 2))
+    ];
+
+    let best: { way: OsmRoadWay; points: L.LatLngTuple[]; closest: ClosestRoadSegment; score: number } | null = null;
+    const seenWayIds = new Set<number>();
+
+    for (const way of roadWays) {
+      if (seenWayIds.has(way.id)) continue;
+      seenWayIds.add(way.id);
+
+      const points = (way.geometry || []).map(point => [point.lat, point.lon] as L.LatLngTuple);
+      const closest = findClosestRoadSegment(points, lat, lng);
+      if (!closest) continue;
+
+      const score = closest.distanceMeters + highwayPriorityPenalty(way.tags?.highway) - roadNameMatchScore(way, corridorName) * 80;
+      if (!best || score < best.score) {
+        best = { way, points, closest, score };
+      }
+    }
+
+    if (!best || best.closest.distanceMeters > ROAD_LOOKUP_RADIUS_METERS * 2) return null;
+    return extractRoadSegmentAroundIncident(best.points, best.closest);
+  } catch (err) {
+    console.warn("Road geometry lookup failed; falling back to local corridor data:", err);
+    return null;
+  }
+};
+
+const getOsrmRoutePath = async (
+  lat: number,
+  lng: number,
+  endLat?: number,
+  endLng?: number
+): Promise<L.LatLngTuple[] | null> => {
+  if (!isValidMapCoordinate(endLat, endLng)) return null;
+
+  const destinationLat = Number(endLat);
+  const destinationLng = Number(endLng);
+  if (lat === destinationLat && lng === destinationLng) return null;
+
+  try {
+    const response = await fetch(`${OSRM_ROUTE_API_URL}/${lng},${lat};${destinationLng},${destinationLat}?overview=full&geometries=geojson`);
+    if (!response.ok) throw new Error(`OSRM returned ${response.status}`);
+
+    const data = await response.json();
+    const coordinates = data.routes?.[0]?.geometry?.coordinates;
+    if (!Array.isArray(coordinates) || coordinates.length < 2) return null;
+
+    return coordinates.map(([routeLng, routeLat]: [number, number]) => [routeLat, routeLng] as L.LatLngTuple);
+  } catch (err) {
+    console.warn("OSRM route lookup failed; falling back to nearest OSM road geometry:", err);
+    return null;
+  }
+};
+
+const resolveEventCorridorPath = async (
+  lat: number,
+  lng: number,
+  corridorName: string,
+  endLat?: number,
+  endLng?: number
+): Promise<L.LatLngTuple[] | null> => {
+  const routedPath = await getOsrmRoutePath(lat, lng, endLat, endLng);
+  if (routedPath) return routedPath;
+
+  const osmRoadSegment = await getNearestOsmRoadSegment(lat, lng, corridorName);
+  if (osmRoadSegment) return osmRoadSegment;
+
+  const predefined = getCorridorPolyline(corridorName);
+  return predefined && predefined.length >= 2 ? predefined : null;
+};
+
+const getEventCorridorPath = async (
+  lat: number,
+  lng: number,
+  corridorName: string,
+  endLat?: number,
+  endLng?: number
+): Promise<L.LatLngTuple[] | null> => {
+  const cacheKey = roadLookupCacheKey(lat, lng, corridorName, endLat, endLng);
+  if (!roadGeometryCache.has(cacheKey)) {
+    roadGeometryCache.set(cacheKey, resolveEventCorridorPath(lat, lng, corridorName, endLat, endLng));
+  }
+  return roadGeometryCache.get(cacheKey)!;
 };
 
 const getIncidentIconSvg = (cause: string, color: string): string => {
@@ -187,7 +417,7 @@ const getIncidentIconSvg = (cause: string, color: string): string => {
       </svg>
     `;
   } else {
-    // Generic high-visibility warning hazard triangle 
+    // Generic high-visibility warning hazard triangle
     return `
       <svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="${color}" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
         <path d="m12 5-8 14h16L12 5Z" />
@@ -201,9 +431,9 @@ const getIncidentIconSvg = (cause: string, color: string): string => {
 const createIncidentLeafletIcon = (cause: string, risk: string, isSelected: boolean = false): L.DivIcon => {
   const normRisk = (risk || "medium").toLowerCase();
   const color = normRisk === "critical" ? "#ef4444" : normRisk === "high" ? "#f97316" : normRisk === "medium" ? "#eab308" : "#22c55e";
-  
+
   const svgContent = getIncidentIconSvg(cause, color);
-  
+
   const markerHtml = `
     <div class="relative flex items-center justify-center" style="transform: translate(0, -16px); pointer-events: auto;">
       <!-- Pulsing high-visibility glow zone -->
@@ -213,7 +443,7 @@ const createIncidentLeafletIcon = (cause: string, risk: string, isSelected: bool
         height: 34px;
         animation-duration: ${normRisk === "critical" ? "0.9s" : "1.8s"};
       "></div>
-      
+
       <!-- Primary Core Badge -->
       <div class="relative z-10 flex h-9.5 w-9.5 items-center justify-center rounded-full border-2 transition-all duration-300" style="
         border-color: ${isSelected ? '#f59e0b' : '#ffffff'};
@@ -225,7 +455,7 @@ const createIncidentLeafletIcon = (cause: string, risk: string, isSelected: bool
       ">
         ${svgContent}
       </div>
-      
+
       <!-- Anchor needle point -->
       <div class="absolute z-0 w-3 h-3 rotate-45 border-r-2 border-b-2" style="
         bottom: -5px;
@@ -392,7 +622,7 @@ export default function MapCommandView({
 
       // Show map in highly detailed and beautifully legible Standard OpenStreetMap Light Theme
       const lightOsmUrl = "https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png";
-      
+
       L.tileLayer(lightOsmUrl, {
         maxZoom: 19,
         attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
@@ -409,17 +639,20 @@ export default function MapCommandView({
     const markerGroup = markerGroupRef.current;
     if (!map || !markerGroup) return;
 
-    // Clean previous markers
-    markerGroup.clearLayers();
+    let cancelled = false;
 
-    const bounds: L.LatLngTuple[] = [];
+    const renderMapActionLayers = async () => {
+      // Clean previous markers
+      markerGroup.clearLayers();
+
+      const bounds: L.LatLngTuple[] = [];
 
     // 1. Plot Active Event if valid & enabled
     if (layers.activeEvent && activeEvent) {
       const lat = Number(activeEvent.event_context?.latitude || (activeEvent as any).latitude || activeEvent.system_trace?.latitude || 12.9716);
       const lng = Number(activeEvent.event_context?.longitude || (activeEvent as any).longitude || activeEvent.system_trace?.longitude || 77.5946);
       const risk = (activeEvent.impact_predictions?.impact_risk || "medium").toLowerCase();
-      
+
       const color = risk === "critical" ? "#ef4444" : risk === "high" ? "#f97316" : risk === "medium" ? "#eab308" : "#22c55e";
 
       if (!isNaN(lat) && !isNaN(lng)) {
@@ -438,23 +671,15 @@ export default function MapCommandView({
         }
 
         // Draw physical closed-road polyline if closure is recommended
-        const activeClosureRecommended = activeEvent.impact_predictions?.closure_recommended === true || 
+        const activeClosureRecommended = activeEvent.impact_predictions?.closure_recommended === true ||
                                          (activeEvent.impact_predictions?.road_closure_probability && activeEvent.impact_predictions.road_closure_probability > 0.4);
-        
+
         if (activeClosureRecommended) {
           const corridorName = activeEvent.event_context?.corridor || activeEvent.event_context?.affected_corridor || "";
-          let polylinePoints = getCorridorPolyline(corridorName);
+          const polylinePoints = await getEventCorridorPath(lat, lng, corridorName);
+          if (cancelled) return;
 
-          if (!polylinePoints && lat && lng) {
-            // Draw a realistic local lane closure segment centered on the incident marker
-            polylinePoints = [
-              [lat - 0.0018, lng - 0.001],
-              [lat, lng],
-              [lat + 0.0018, lng + 0.001]
-            ];
-          }
-
-          if (polylinePoints && polylinePoints.length > 0) {
+          if (polylinePoints && polylinePoints.length >= 2) {
             // High contrast outline to make it pop on dark theme
             L.polyline(polylinePoints, {
               color: "#020617",
@@ -519,7 +744,8 @@ export default function MapCommandView({
         const corridorName = activeEvent.event_context?.corridor || activeEvent.event_context?.affected_corridor || "";
         const endLat = activeEvent.event_context?.endlatitude || (activeEvent as any).endlatitude;
         const endLng = activeEvent.event_context?.endlongitude || (activeEvent as any).endlongitude;
-        const pathPoints = getEventCorridorPath(lat, lng, corridorName, endLat, endLng);
+        const pathPoints = await getEventCorridorPath(lat, lng, corridorName, endLat, endLng);
+        if (cancelled) return;
 
         const popupContent = `
           <div class="text-xs space-y-1.5 leading-relaxed overflow-hidden py-1 text-slate-900 font-sans">
@@ -537,27 +763,29 @@ export default function MapCommandView({
           </div>
         `;
 
-        // 1. Double layer high-craft Polyline representation representing exact affected road segment
-        L.polyline(pathPoints, {
-          color: color,
-          weight: 12,
-          opacity: 0.35
-        }).addTo(markerGroup);
+        // 1. Double layer high-craft Polyline representation snapped to actual road geometry
+        if (pathPoints && pathPoints.length >= 2) {
+          L.polyline(pathPoints, {
+            color: color,
+            weight: 12,
+            opacity: 0.35
+          }).addTo(markerGroup);
 
-        const mainPolyline = L.polyline(pathPoints, {
-          color: color,
-          weight: 5,
-          opacity: 0.95,
-          dashArray: risk === "critical" || risk === "high" ? "8, 8" : undefined
-        }).addTo(markerGroup);
+          const mainPolyline = L.polyline(pathPoints, {
+            color: color,
+            weight: 5,
+            opacity: 0.95,
+            dashArray: risk === "critical" || risk === "high" ? "8, 8" : undefined
+          }).addTo(markerGroup);
 
-        // Bind interactive popups and tooltip on the Polyline
-        mainPolyline.bindPopup(popupContent).openPopup();
-        
-        mainPolyline.bindTooltip(`⚠️ ACTIVE CORRIDOR: ${corridorName || "Lane segment"} (${risk.toUpperCase()})`, {
-          sticky: true,
-          className: "text-[10px] font-mono bg-slate-950/95 text-slate-100 border border-slate-700/50 px-2 py-0.5 rounded leading-none shadow-md font-bold"
-        });
+          // Bind interactive popups and tooltip on the Polyline
+          mainPolyline.bindPopup(popupContent).openPopup();
+
+          mainPolyline.bindTooltip(`⚠️ ACTIVE CORRIDOR: ${corridorName || "Lane segment"} (${risk.toUpperCase()})`, {
+            sticky: true,
+            className: "text-[10px] font-mono bg-slate-950/95 text-slate-100 border border-slate-700/50 px-2 py-0.5 rounded leading-none shadow-md font-bold"
+          });
+        }
 
         // 1.1 Add the centerpiece custom high-visibility SVG pin at latitude/longitude epicenter
         const activeCause = activeEvent.event_context?.raw_cause || (activeEvent as any).event_cause || "unknown";
@@ -566,16 +794,18 @@ export default function MapCommandView({
           .addTo(markerGroup)
           .bindPopup(popupContent);
 
-        // Add coordinate endpoints of the corridor to bounds so map frames them too
-        pathPoints.forEach(pt => bounds.push(pt));
+        // Add coordinate endpoints of the road-aligned segment to bounds so map frames them too
+        if (pathPoints && pathPoints.length >= 2) {
+          pathPoints.forEach(pt => bounds.push(pt));
+        }
       }
     }
 
     // 2. Plot Batch Events if active & enabled
     if (layers.criticalEvents && batchEvents && batchEvents.length > 0) {
-      batchEvents.forEach(ev => {
+      for (const ev of batchEvents) {
         // Skip default active if already plotted with activeEvent
-        if (activeEvent && ev.event_id === activeEvent.event_id && layers.activeEvent) return;
+        if (activeEvent && ev.event_id === activeEvent.event_id && layers.activeEvent) continue;
 
         const lat = Number(ev.event_context?.latitude || (ev as any).latitude || ev.system_trace?.latitude || 12.9716);
         const lng = Number(ev.event_context?.longitude || (ev as any).longitude || ev.system_trace?.longitude || 77.5946);
@@ -596,22 +826,15 @@ export default function MapCommandView({
           }
 
           // Check road closure for batch items
-          const batchClosureRecommended = ev.impact_predictions?.closure_recommended === true || 
+          const batchClosureRecommended = ev.impact_predictions?.closure_recommended === true ||
                                            (ev.impact_predictions?.road_closure_probability && ev.impact_predictions.road_closure_probability > 0.4);
 
           if (batchClosureRecommended) {
             const corridorName = ev.event_context?.corridor || ev.event_context?.affected_corridor || "";
-            let polylinePoints = getCorridorPolyline(corridorName);
+            const polylinePoints = await getEventCorridorPath(lat, lng, corridorName);
+            if (cancelled) return;
 
-            if (!polylinePoints && lat && lng) {
-              polylinePoints = [
-                [lat - 0.0018, lng - 0.001],
-                [lat, lng],
-                [lat + 0.0018, lng + 0.001]
-              ];
-            }
-
-            if (polylinePoints && polylinePoints.length > 0) {
+            if (polylinePoints && polylinePoints.length >= 2) {
               // High contrast outline
               L.polyline(polylinePoints, {
                 color: "#ffffff",
@@ -655,7 +878,8 @@ export default function MapCommandView({
           const batchCorridorName = ev.event_context?.corridor || ev.event_context?.affected_corridor || "";
           const batchEndLat = ev.event_context?.endlatitude || (ev as any).endlatitude;
           const batchEndLng = ev.event_context?.endlongitude || (ev as any).endlongitude;
-          const batchPathPoints = getEventCorridorPath(lat, lng, batchCorridorName, batchEndLat, batchEndLng);
+          const batchPathPoints = await getEventCorridorPath(lat, lng, batchCorridorName, batchEndLat, batchEndLng);
+          if (cancelled) return;
 
           const popupContent = `
             <div class="text-xs space-y-1 leading-relaxed text-slate-900 font-sans">
@@ -671,24 +895,26 @@ export default function MapCommandView({
             </div>
           `;
 
-          L.polyline(batchPathPoints, {
-            color: color,
-            weight: 9,
-            opacity: 0.25
-          }).addTo(markerGroup);
+          if (batchPathPoints && batchPathPoints.length >= 2) {
+            L.polyline(batchPathPoints, {
+              color: color,
+              weight: 9,
+              opacity: 0.25
+            }).addTo(markerGroup);
 
-          const batchMainPolyline = L.polyline(batchPathPoints, {
-            color: color,
-            weight: 4,
-            opacity: 0.85,
-            dashArray: "6, 6"
-          }).addTo(markerGroup);
+            const batchMainPolyline = L.polyline(batchPathPoints, {
+              color: color,
+              weight: 4,
+              opacity: 0.85,
+              dashArray: "6, 6"
+            }).addTo(markerGroup);
 
-          batchMainPolyline.bindPopup(popupContent);
-          batchMainPolyline.bindTooltip(`⚠️ BATCH INCIDENT: ${ev.event_id} (${risk.toUpperCase()})`, {
-            sticky: true,
-            className: "text-[10px] font-mono bg-slate-900 text-slate-100 border border-slate-700 px-1.5 py-0.5 rounded leading-none shadow-md"
-          });
+            batchMainPolyline.bindPopup(popupContent);
+            batchMainPolyline.bindTooltip(`⚠️ BATCH INCIDENT: ${ev.event_id} (${risk.toUpperCase()})`, {
+              sticky: true,
+              className: "text-[10px] font-mono bg-slate-900 text-slate-100 border border-slate-700 px-1.5 py-0.5 rounded leading-none shadow-md"
+            });
+          }
 
           // 2.1 Add the epicenter custom high-visibility SVG pin for this batch incident
           const batchCause = ev.event_context?.raw_cause || (ev as any).event_cause || "unknown";
@@ -697,9 +923,11 @@ export default function MapCommandView({
             .addTo(markerGroup)
             .bindPopup(popupContent);
 
-          batchPathPoints.forEach(pt => bounds.push(pt));
+          if (batchPathPoints && batchPathPoints.length >= 2) {
+            batchPathPoints.forEach(pt => bounds.push(pt));
+          }
         }
-      });
+      }
     }
 
     // 3. Plot Police Stations if enabled
@@ -752,15 +980,22 @@ export default function MapCommandView({
       });
     }
 
-    // Adjust map viewport to frame everything plotted automatically
-    if (bounds.length > 0) {
-      map.fitBounds(bounds, { padding: [50, 50], maxZoom: 14 });
-    }
+      // Adjust map viewport to frame everything plotted automatically
+      if (!cancelled && bounds.length > 0) {
+        map.fitBounds(bounds, { padding: [50, 50], maxZoom: 14 });
+      }
+    };
+
+    renderMapActionLayers();
+
+    return () => {
+      cancelled = true;
+    };
   }, [activeEvent, batchEvents, policeStations, layers, selectedStationId]);
 
   return (
-    <div className={isFullscreen 
-      ? "fixed inset-0 z-[9999] bg-slate-900 w-screen h-screen overflow-hidden" 
+    <div className={isFullscreen
+      ? "fixed inset-0 z-[9999] bg-slate-900 w-screen h-screen overflow-hidden"
       : "relative w-full h-[380px] bg-slate-50 border border-slate-200 rounded-lg overflow-hidden shadow-xl"
     }>
       <div id="map-canvas" ref={mapContainerRef} className="w-full h-full z-10" />
