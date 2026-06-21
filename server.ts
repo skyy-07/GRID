@@ -1201,7 +1201,7 @@ app.get("/api/health", (req, res) => {
 // 2. GET /api/config/public
 app.get("/api/config/public", (req, res) => {
   res.json({
-    MAPTILER_API_KEY: process.env.MAPTILER_API_KEY || "P9WweRtarGwCzzxvY3wP",
+    MAPTILER_API_KEY: process.env.MAPTILER_API_KEY || "",
     is_prediction_mock: !process.env.PREDICTION_API_BASE_URL,
     is_gemini_active: !!process.env.GEMINI_API_KEY,
     prediction_base_url: process.env.PREDICTION_API_BASE_URL || ""
@@ -1217,7 +1217,7 @@ app.post("/api/parse-event", async (req, res) => {
   }
 
   const defaultDateTime = new Date().toISOString();
-  const maptilerApiKey = process.env.MAPTILER_API_KEY || "P9WweRtarGwCzzxvY3wP";
+  const maptilerApiKey = process.env.MAPTILER_API_KEY || "";
 
   // If Gemini API is not configured, fallback to a smart regex extractor corrected by MapTiler Geocoding
   if (!ai) {

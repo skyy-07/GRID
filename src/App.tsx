@@ -11,7 +11,6 @@ import ImpactDashboardPanel from "./components/ImpactDashboardPanel";
 import MapCommandView from "./components/MapCommandView";
 import PoliceDeploymentPanel from "./components/PoliceDeploymentPanel";
 import CriticalEventsPanel from "./components/CriticalEventsPanel";
-import BatchPredictionPanel from "./components/BatchPredictionPanel";
 import CommandJsonPanel from "./components/CommandJsonPanel";
 import PostEventLearningPanel from "./components/PostEventLearningPanel";
 
@@ -28,16 +27,15 @@ import {
   FileCode, 
   Map, 
   Send,
-  Database,
   Sliders,
-  Sparkles,
+  ClipboardList,
   Info
 } from "lucide-react";
 
 export default function App() {
   // Sidebar tab selector state
   const [activeTab, setActiveTab] = useState<
-    "intake" | "dashboard" | "map" | "deployment" | "roster" | "batch" | "command_json" | "post_event"
+    "intake" | "dashboard" | "map" | "deployment" | "roster" | "command_json" | "post_event"
   >("intake");
 
   // Core state storage matching requirements
@@ -224,30 +222,7 @@ export default function App() {
     }
   };
 
-  // 3. Batch prediction action
-  const handlePredictBatch = async (eventsList: any[]) => {
-    setIsPredicting(true);
-    try {
-      const response = await fetch("/api/predict-batch-json", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ events: eventsList })
-      });
-
-      if (!response.ok) throw new Error("Batch process failed");
-      const res = await response.json();
-      if (res.success && res.predictions) {
-        // Append all predictions to results registry
-        setBatchResults(res.predictions);
-      }
-    } catch (error: any) {
-      alert("Batch execution failed: " + error.message);
-    } finally {
-      setIsPredicting(false);
-    }
-  };
-
-  // Direct manual setting of custom pasted ML prediction
+  // 3. Direct manual setting of custom pasted ML prediction
   const handleSetCustomPrediction = (customPred: PredictionData) => {
     setPrediction(customPred);
     // Add to lists
@@ -422,16 +397,6 @@ export default function App() {
               <span className="text-neutral-400 font-bold">Demo Heuristics Fallback</span>
             )}
           </div>
-
-          <div className="bg-zinc-900 border border-zinc-800 px-3 py-1.5 rounded-lg flex items-center gap-1.5 text-zinc-400">
-            <FileCode className="w-3.5 h-3.5 text-emerald-400" />
-            <span>Gemini API:</span>
-            {healthInfo?.config?.GEMINI_API_KEY?.configured ? (
-              <span className="text-emerald-400 font-bold">Active (Parsing Only)</span>
-            ) : (
-              <span className="text-zinc-500 font-bold">Local Extraction Form</span>
-            )}
-          </div>
         </div>
       </header>
 
@@ -454,7 +419,7 @@ export default function App() {
                     : "text-zinc-400 hover:bg-zinc-800 hover:text-white"
                 }`}
               >
-                <Sparkles className="w-4 h-4 shrink-0 text-blue-500" />
+                <ClipboardList className="w-4 h-4 shrink-0 text-blue-500" />
                 Event Intake
               </button>
 
@@ -504,18 +469,6 @@ export default function App() {
               >
                 <AlertTriangle className="w-4 h-4 shrink-0 text-orange-500" />
                 Critical Events
-              </button>
-
-              <button
-                onClick={() => setActiveTab("batch")}
-                className={`w-full flex items-center gap-3 px-3 py-2 text-sm rounded-md font-medium cursor-pointer transition-colors ${
-                  activeTab === "batch"
-                    ? "bg-zinc-800 text-white border border-zinc-700"
-                    : "text-zinc-400 hover:bg-zinc-800 hover:text-white"
-                }`}
-              >
-                <Database className="w-4 h-4 shrink-0 text-purple-400" />
-                Batch Prediction
               </button>
 
               <button
@@ -739,29 +692,6 @@ export default function App() {
                   setActiveTab("dashboard");
                 }}
                 selectedEventId={prediction?.event_id}
-              />
-            </div>
-          )}
-
-          {activeTab === "batch" && (
-            <div className="space-y-6">
-              <div className="space-y-1">
-                <h2 className="text-lg font-bold font-display uppercase tracking-wider text-zinc-100">
-                  Batch Predictions Pipeline
-                </h2>
-                <p className="text-xs text-zinc-500">
-                  Evaluate bulk data cases and plot them collectively onto the spatial basemap.
-                </p>
-              </div>
-
-              <BatchPredictionPanel
-                onPredictBatch={handlePredictBatch}
-                batchResults={batchResults}
-                isLoading={isPredicting}
-                onSetBatchToMap={(results) => {
-                  // batchResults already synced, nothing extra strictly needed except alerting map layers
-                  setMapLayers(prev => ({ ...prev, criticalEvents: true }));
-                }}
               />
             </div>
           )}
