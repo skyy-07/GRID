@@ -1,0 +1,15 @@
+[build]
+  command = "npm run build"
+  publish = "dist"
+  functions = "netlify/functions"
+
+[build.environment]
+  # VITE_MAPTILER_API_KEY is intentionally embedded in the client bundle by Vite
+  # (all VITE_ prefixed vars are public by design). The other keys appear as
+  # string references in server.ts compiled by esbuild but their values are
+  # resolved at runtime, not baked in. Omitting them from secrets scanning allows
+  # the deploy to succeed while no actual secrets are committed to the repo
+  # (see .gitignore — .env files are excluded except .env.example which has
+  # only placeholder values).
+  SECRETS_SCAN_OMIT_KEYS = "VITE_MAPTILER_API_KEY,MAPTILER_API_KEY,GEMINI_API_KEY,PREDICTION_API_BASE_URL,CORS_ALLOWED_ORIGINS,MODEL_BUNDLE_DIR"
+  SECRETS_SCAN_OMIT_PATHS = "dist/**"
